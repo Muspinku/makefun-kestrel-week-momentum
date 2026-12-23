@@ -39,6 +39,8 @@ ordinary rebalancing keeps the 2% anti-churn threshold.
 """
 from __future__ import annotations
 
+import gzip
+import http.client
 import json
 import math
 import os
@@ -131,12 +133,40 @@ def save_state(st: dict) -> None:
 
 
 # -------------------------------------------------------------------- feed
-def fetch_bars(symbol: str) -> list[float]:
-    url = (f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
+def fetch_bars(symbol: str, attempt: int = 0) -> list[float]:
+    # 23 Dec session 1: plain ~15 KB chart JSON was repeatedly truncated
+    # by the egress proxy (IncompleteRead, often 0 bytes) inside the
+    # daemon, while manual fetches succeeded. Gzip cuts the body to
+    # ~4.6 KB, hosts alternate per attempt, and the body is read in
+    # chunks so a truncated stream raises and is retried by get_feed
+    # instead of silently parsing partial data. Same Yahoo data,
+    # same bars; strategy/sizing/guard parameters untouched.
+    host = "query1" if attempt % 2 == 0 else "query2"
+    url = (f"https://{host}.finance.yahoo.com/v8/finance/chart/{symbol}"
            "?range=6mo&interval=1d")
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=25) as resp:
-        doc = json.loads(resp.read().decode())
+    req = urllib.request.Request(url, headers={
+        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) "
+                      "AppleWebKit/537.36 Chrome/131 Safari/537.36",
+        "Accept": "application/json,text/plain,*/*",
+        "Accept-Encoding": "gzip",
+        "Accept-Language": "en-US,en;q=0.9",
+    })
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        chunks = []
+        while True:
+            try:
+                chunk = resp.read(8192)
+            except http.client.IncompleteRead as exc:
+                if exc.partial:
+                    chunks.append(exc.partial)
+                raise
+            if not chunk:
+                break
+            chunks.append(chunk)
+        raw = b"".join(chunks)
+        if resp.headers.get("Content-Encoding") == "gzip":
+            raw = gzip.decompress(raw)
+    doc = json.loads(raw.decode())
     result = doc["chart"]["result"][0]
     closes = result["indicators"]["quote"][0]["close"]
     bars = [float(c) for c in closes if c]
@@ -150,17 +180,24 @@ def get_feed() -> tuple[dict[str, list[float]], bool]:
     """Return (bars by symbol, fresh?). Fresh = fetched now for >=8 names.
     Falls back to the on-disk cache, which is never 'fresh'."""
     bars: dict[str, list[float]] = {}
-    for sym in UNIVERSE:
-        for attempt in range(2):
-            try:
-                b = fetch_bars(sym)
-                if len(b) >= 55:
-                    bars[sym] = b
-                break
-            except Exception as exc:  # noqa: BLE001 - feed is best-effort
-                if attempt == 1:
-                    log(f"feed {sym} failed: {exc!r:.120}")
-                time.sleep(1)
+    # Two spaced passes: a truncation burst that kills one symbol often
+    # clears by the time the rest of the universe has been fetched.
+    for pass_no in range(2):
+        for sym in UNIVERSE:
+            if sym in bars:
+                continue
+            for attempt in range(2):
+                try:
+                    b = fetch_bars(sym, pass_no * 2 + attempt)
+                    if len(b) >= 55:
+                        bars[sym] = b
+                    break
+                except Exception as exc:  # noqa: BLE001 - best-effort
+                    if pass_no == 1 and attempt == 1:
+                        log(f"feed {sym} failed: {exc!r:.120}")
+                    time.sleep(0.5 * (attempt + 1))
+        if len(bars) >= 8:
+            break
     if len(bars) >= 8:
         try:
             FEED_PATH.write_text(json.dumps({"ts": time.time(), "bars": bars}))
