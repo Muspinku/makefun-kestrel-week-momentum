@@ -29,6 +29,13 @@ before any order on every step; the order counter is persisted to disk
 before an order is sent (tags mf1.<commit8>.<n>, 100% of race orders);
 a stale price feed blocks new entries but never blocks guards/flatten;
 outside NYSE sessions the bot idles. No shorts (unproven sleeve here).
+
+Judge-ordered pre-first-fill patch (signal/sizing parameters untouched):
+fills-gate assurance sizes itself from needed = 10 - fills - open
+positions and never sells before its buy is confirmed filled at the
+venue; guard/cap-driven sells use a max($400, 0.4% equity) threshold
+so the 60% Christmas cap and the -1.2% halving actually execute, while
+ordinary rebalancing keeps the 2% anti-churn threshold.
 """
 from __future__ import annotations
 
@@ -110,7 +117,11 @@ def load_state() -> dict:
     return {"counter": 0, "equity_by_date": {}, "turnover_usd": 0.0,
             "target": {}, "target_date": "", "halted_date": "",
             "halved_date": "", "trimmed_date": "", "locked": False,
-            "assurance_open": False, "orders_sent": 0}
+            "assurance_open": False, "orders_sent": 0,
+            "assurance_state": "", "assurance_fills_before": 0,
+            "assurance_spy_mv_before": 0.0, "assurance_spy_qty_before": 0.0,
+            "assurance_since": 0.0, "assurance_attempt_date": "",
+            "assurance_attempts": 0}
 
 
 def save_state(st: dict) -> None:
@@ -252,6 +263,146 @@ def flatten(st: dict, positions: dict[str, float], why: str) -> None:
             place(st, sym, "sell", mv)
 
 
+# ------------------------------------------------- guard/cap sell planning
+def sell_threshold(equity: float, guard_driven: bool) -> float:
+    """Per-name excess needed before a rebalance sell fires. Guard/cap
+    sells (60% Christmas cap, -1.2% halving, profit-lock, DD guard) use
+    max($400, 0.4% equity) so small trims really execute; ordinary
+    rebalancing keeps max($400, 2% equity) against churn."""
+    return max(MIN_ORDER_USD, (0.004 if guard_driven else 0.02) * equity)
+
+
+def plan_sells(positions: dict[str, float], target: dict[str, float],
+               equity: float, guard_driven: bool) -> list[tuple[str, float]]:
+    """Sells toward target weights. A name dropped from target sells in
+    full; an overweight name sells its excess once past the threshold."""
+    threshold = sell_threshold(equity, guard_driven)
+    sells = []
+    for sym, mv in sorted(positions.items()):
+        want = target.get(sym, 0.0) * equity
+        excess = mv - want
+        if excess > 1 and (want == 0 or excess >= threshold):
+            sells.append((sym, min(excess, mv)))
+    return sells
+
+
+# --------------------------------------------------- fills-gate assurance
+ASSURANCE_USD = 800.0
+ASSURANCE_MAX_BUY_ATTEMPTS = 3    # per window day; refused buy = no sell
+ASSURANCE_CONFIRM_TIMEOUT = 600.0  # seconds before an unconfirmed leg retries
+
+
+def assurance_needed(fills: int, open_positions: int) -> int:
+    """Fills still missing for the >=10 gate. Each open position will
+    produce a flatten fill, so it needs no assurance."""
+    return max(0, 10 - fills - open_positions)
+
+
+def assurance_round_trips(needed: int) -> int:
+    return math.ceil(needed / 2) if needed > 0 else 0
+
+
+def assurance_window(today: str, t: dtime) -> bool:
+    """Buy initiation windows (ET): 29 Dec from 14:00, and 30 Dec
+    12:00-14:30, before the 15:00 flatten. Assurance is gate insurance,
+    explicitly exempt from the 30 Dec no-new-entries rule. Confirming or
+    closing an already-open assurance leg is allowed outside the window."""
+    if today == "2026-12-29":
+        return t >= dtime(14, 0)
+    if today == FINAL_DATE:
+        return dtime(12, 0) <= t <= dtime(14, 30)
+    return False
+
+
+def _assurance_clear(st: dict) -> None:
+    st["assurance_state"] = ""
+    st["assurance_open"] = False
+
+
+def assurance_decision(st: dict, today: str, fills: int, open_positions: int,
+                       spy_mv: float, spy_qty: float, in_window: bool,
+                       now_ts: float) -> tuple[str, float]:
+    """Next assurance action: ("buy"|"sell"|"wait"|"none", usd).
+
+    Sell is returned only after the assurance buy is confirmed filled at
+    the venue (fills rose AND the SPY position grew versus the snapshot
+    taken before the buy), and the sell notional is capped at 99% of the
+    confirmed increase, so the shares sold never exceed the assurance
+    shares actually held — never a naked sell. A refused buy leaves the
+    state empty, so no sell can ever follow it."""
+    state = st.get("assurance_state", "")
+    if state in ("buy_sent", "held"):
+        held_qty = spy_qty - float(st.get("assurance_spy_qty_before", 0.0))
+        if held_qty > 1e-9 and spy_qty > 0:
+            held_usd = held_qty * spy_mv / spy_qty  # value at current price
+        else:
+            held_usd = spy_mv - float(st.get("assurance_spy_mv_before", 0.0))
+        confirmed = fills > int(st.get("assurance_fills_before", 0)) and (
+            held_qty > 1e-9 or held_usd > 1.0)
+        if confirmed:
+            amount = min(held_usd * 0.99, spy_mv)
+            if amount >= 1.0:
+                return "sell", amount
+            _assurance_clear(st)  # confirmed but already closed elsewhere
+            return "none", 0.0
+        if now_ts - float(st.get("assurance_since", 0.0)) > ASSURANCE_CONFIRM_TIMEOUT:
+            _assurance_clear(st)  # buy never confirmed; may retry, never sell
+        else:
+            return "wait", 0.0
+    elif state == "sell_sent":
+        sold = (fills > int(st.get("assurance_sell_fills_before", 0))
+                or spy_qty < float(st.get("assurance_sell_qty_before", 0.0)) - 1e-9)
+        if sold:
+            _assurance_clear(st)
+            return "none", 0.0
+        if now_ts - float(st.get("assurance_since", 0.0)) > ASSURANCE_CONFIRM_TIMEOUT:
+            st["assurance_state"] = "held"  # retry the sell next step
+        else:
+            return "wait", 0.0
+    if not in_window:
+        return "none", 0.0
+    if st.get("assurance_attempt_date") != today:
+        st["assurance_attempt_date"] = today
+        st["assurance_attempts"] = 0
+    if assurance_needed(fills, open_positions) <= 0:
+        return "none", 0.0
+    if int(st.get("assurance_attempts", 0)) >= ASSURANCE_MAX_BUY_ATTEMPTS:
+        return "none", 0.0
+    return "buy", ASSURANCE_USD
+
+
+def assurance_record_buy(st: dict, today: str, fills: int, spy_mv: float,
+                         spy_qty: float, now_ts: float, accepted: bool) -> None:
+    """Record a buy attempt. Only an accepted buy arms the sell leg, with
+    the pre-buy venue snapshot the confirmation check compares against."""
+    if st.get("assurance_attempt_date") != today:
+        st["assurance_attempt_date"] = today
+        st["assurance_attempts"] = 0
+    st["assurance_attempts"] = int(st.get("assurance_attempts", 0)) + 1
+    if accepted:
+        st["assurance_state"] = "buy_sent"
+        st["assurance_open"] = True
+        st["assurance_fills_before"] = fills
+        st["assurance_spy_mv_before"] = spy_mv
+        st["assurance_spy_qty_before"] = spy_qty
+        st["assurance_since"] = now_ts
+    else:
+        _assurance_clear(st)
+
+
+def assurance_record_sell(st: dict, fills: int, spy_qty: float,
+                          now_ts: float, accepted: bool) -> None:
+    """Record the closing sell. Refused sell stays 'held' and retries;
+    accepted sell waits for venue confirmation before the next trip."""
+    if accepted:
+        st["assurance_state"] = "sell_sent"
+        st["assurance_sell_fills_before"] = fills
+        st["assurance_sell_qty_before"] = spy_qty
+        st["assurance_since"] = now_ts
+    else:
+        st["assurance_state"] = "held"
+
+
 # --------------------------------------------------------------------- step
 def main() -> int:
     if not KEY or len(COMMIT8) != 8:
@@ -272,12 +423,14 @@ def main() -> int:
         return 1
     equity = float(account.get("equity", 0) or 0)
     positions: dict[str, float] = {}
+    positions_qty: dict[str, float] = {}
     for p in pos_doc.get("positions", pos_doc.get("items", [])):
         mv = p.get("market_value")
         if mv is None:
             mv = float(p.get("qty", 0) or 0) * float(p.get("avg_cost", 0) or 0)
         if abs(float(mv)) > 0.5 and p.get("asset_class", "stock") == "stock":
             positions[p["symbol"]] = float(mv)
+            positions_qty[p["symbol"]] = float(p.get("qty", 0) or 0)
     fills = fills_doc.get("fills", fills_doc.get("items", []))
     stock_fills = sum(1 for f in fills if f.get("asset_class", "stock") == "stock")
     gross_now = sum(abs(v) for v in positions.values()) / equity if equity else 0.0
@@ -373,17 +526,37 @@ def main() -> int:
                 return 0
 
     # ------------------------------------------------- fills gate assurance
-    if (today == "2026-12-29" and now.time() >= dtime(14, 0)
-            and stock_fills < 8 and mins_to_close > 45):
-        if st.get("assurance_open"):
-            place(st, "SPY", "sell", 800.0)
-            st["assurance_open"] = False
-        else:
-            place(st, "SPY", "buy", 800.0)
-            st["assurance_open"] = True
+    # needed = 10 - fills - open positions (open positions flatten-fill);
+    # round-trips of SPY $800, ceil(needed/2) of them, in the 29 Dec
+    # >=14:00 ET and 30 Dec 12:00-14:30 ET windows. Sell only after the
+    # buy is confirmed filled; a refused buy never produces a sell.
+    in_window = assurance_window(today, now.time()) and mins_to_close > 10
+    action, amount = assurance_decision(
+        st, today, stock_fills, len(positions), positions.get("SPY", 0.0),
+        positions_qty.get("SPY", 0.0), in_window, time.time())
+    if action == "buy":
+        needed = assurance_needed(stock_fills, len(positions))
+        log(f"fills assurance buy SPY ${amount:.0f}: fills={stock_fills} "
+            f"open={len(positions)} needed={needed} "
+            f"trips={assurance_round_trips(needed)}")
+        accepted = place(st, "SPY", "buy", amount)
+        assurance_record_buy(st, today, stock_fills, positions.get("SPY", 0.0),
+                             positions_qty.get("SPY", 0.0), time.time(), accepted)
         save_state(st)
-        log(f"fills assurance round-trip, fills={stock_fills}")
         return 0
+    if action == "sell":
+        log(f"fills assurance sell SPY ${amount:.0f} (buy confirmed filled, "
+            f"fills={stock_fills})")
+        accepted = place(st, "SPY", "sell", amount)
+        assurance_record_sell(st, stock_fills, positions_qty.get("SPY", 0.0),
+                              time.time(), accepted)
+        save_state(st)
+        return 0
+    if action == "wait":
+        save_state(st)
+        log(f"fills assurance waiting for venue confirmation, fills={stock_fills}")
+        return 0
+    save_state(st)  # persist any assurance state transition from the decision
 
     # ------------------------------------------------------------ rebalance
     entries_open = (
@@ -400,13 +573,15 @@ def main() -> int:
     if st.get("target_date") != today:
         log("waiting for today's 10:00 ET signal; holding overnight positions")
         return 0
-    # sells first: names dropped from target or overweight
-    for sym, mv in sorted(positions.items()):
-        want = target.get(sym, 0.0) * equity
-        excess = mv - want
-        if excess >= max(MIN_ORDER_USD, 0.02 * equity) or (want == 0 and excess > 1):
-            place(st, sym, "sell", min(excess, mv))
-            acted = True
+    # sells first: names dropped from target or overweight. Guard/cap-
+    # driven sells (60% Christmas cap, -1.2% halving, profit-lock cap,
+    # DD vol halving) use the low threshold so the trim really executes;
+    # ordinary rebalancing keeps the 2% anti-churn threshold.
+    guard_driven = (day_ret <= -0.012 or gross_cap_today < GROSS_CAP
+                    or vol_scale < 1.0)
+    for sym, amount in plan_sells(positions, target, equity, guard_driven):
+        place(st, sym, "sell", amount)
+        acted = True
     if entries_open:
         for sym, w in sorted(target.items(), key=lambda kv: -kv[1]):
             deficit = w * equity - positions.get(sym, 0.0)
