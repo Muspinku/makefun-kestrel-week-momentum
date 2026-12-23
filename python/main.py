@@ -39,8 +39,6 @@ ordinary rebalancing keeps the 2% anti-churn threshold.
 """
 from __future__ import annotations
 
-import gzip
-import http.client
 import json
 import math
 import os
@@ -134,39 +132,24 @@ def save_state(st: dict) -> None:
 
 # -------------------------------------------------------------------- feed
 def fetch_bars(symbol: str, attempt: int = 0) -> list[float]:
-    # 23 Dec session 1: plain ~15 KB chart JSON was repeatedly truncated
-    # by the egress proxy (IncompleteRead, often 0 bytes) inside the
-    # daemon, while manual fetches succeeded. Gzip cuts the body to
-    # ~4.6 KB, hosts alternate per attempt, and the body is read in
-    # chunks so a truncated stream raises and is retried by get_feed
-    # instead of silently parsing partial data. Same Yahoo data,
+    # 23 Dec session 1: urllib chart fetches inside the daemon were
+    # repeatedly truncated by the egress proxy (IncompleteRead, often
+    # 0 bytes; later HTTP 429), while curl to the same URL succeeded —
+    # the same reason venue I/O above uses curl. Fetch via curl
+    # --compressed (~4.6 KB body), alternate query1/query2 per attempt,
+    # and let get_feed retry in a second spaced pass. Same Yahoo data,
     # same bars; strategy/sizing/guard parameters untouched.
     host = "query1" if attempt % 2 == 0 else "query2"
     url = (f"https://{host}.finance.yahoo.com/v8/finance/chart/{symbol}"
            "?range=6mo&interval=1d")
-    req = urllib.request.Request(url, headers={
-        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) "
-                      "AppleWebKit/537.36 Chrome/131 Safari/537.36",
-        "Accept": "application/json,text/plain,*/*",
-        "Accept-Encoding": "gzip",
-        "Accept-Language": "en-US,en;q=0.9",
-    })
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        chunks = []
-        while True:
-            try:
-                chunk = resp.read(8192)
-            except http.client.IncompleteRead as exc:
-                if exc.partial:
-                    chunks.append(exc.partial)
-                raise
-            if not chunk:
-                break
-            chunks.append(chunk)
-        raw = b"".join(chunks)
-        if resp.headers.get("Content-Encoding") == "gzip":
-            raw = gzip.decompress(raw)
-    doc = json.loads(raw.decode())
+    cmd = ["curl", "-s", "-m", "20", "--compressed",
+           "-w", "\n%{http_code}", "-H", "User-Agent: Mozilla/5.0", url]
+    out = subprocess.run(cmd, capture_output=True, text=True,
+                         timeout=30).stdout
+    body, _, code = out.rpartition("\n")
+    if int(code or 0) != 200 or not body:
+        raise RuntimeError(f"feed HTTP {code or 0} {symbol}")
+    doc = json.loads(body)
     result = doc["chart"]["result"][0]
     closes = result["indicators"]["quote"][0]["close"]
     bars = [float(c) for c in closes if c]
