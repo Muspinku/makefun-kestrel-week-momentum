@@ -395,6 +395,11 @@ def main() -> int:
     if not fresh:
         log("feed not fresh: no new entries (guards/flatten still armed)")
     acted = False
+    # rebalance sells only against today's target: before the 10:00 ET
+    # signal exists, yesterday's target must not liquidate overnight holds
+    if st.get("target_date") != today:
+        log("waiting for today's 10:00 ET signal; holding overnight positions")
+        return 0
     # sells first: names dropped from target or overweight
     for sym, mv in sorted(positions.items()):
         want = target.get(sym, 0.0) * equity
